@@ -1,0 +1,44 @@
+# 1. Clean up
+kubectl delete namespace scn-demo
+Start-Sleep 10
+
+# 2. Create namespace
+kubectl create namespace scn-demo
+kubectl config set-context --current --namespace=scn-demo
+
+# 3. Deploy Redis
+kubectl apply -f redis.yaml
+kubectl apply -f redis-service.yaml
+kubectl wait --for=condition=Ready pod/redis -n scn-demo --timeout=60s
+
+# 4. Create ConfigMaps
+kubectl create configmap scn-scripts --from-file=app.py -n scn-demo
+kubectl create configmap scn-monitor-scripts --from-file=scn_monitor.py -n scn-demo
+
+# 5. Deploy RBAC
+kubectl apply -f rbac.yaml
+
+# 6. Deploy app (will crash - no SCN)
+kubectl apply -f app.yaml
+Start-Sleep 20
+kubectl logs deployment/scn-app -n scn-demo --tail=20
+
+# 7. Deploy monitor (will fix)
+kubectl apply -f monitor.yaml
+Start-Sleep 40
+kubectl logs deployment/scn-monitor -n scn-demo --tail=30
+kubectl logs deployment/scn-app -n scn-demo --tail=20
+
+# 8. Check Redis
+kubectl exec redis -n scn-demo -- redis-cli HGET metadata:debezium:offsets connector1
+
+# 9. Trigger wrong SCN
+$wrongScn = '{"server":"QA-SAPERP","commit_scn":200000,"snapshot":false}'
+kubectl exec redis -n scn-demo -- redis-cli HSET metadata:debezium:offsets connector1 $wrongScn
+kubectl rollout restart deployment/scn-app -n scn-demo
+Start-Sleep 20
+kubectl logs deployment/scn-app -n scn-demo --tail=20
+
+# 10. Watch monitor fix it
+Start-Sleep 40
+kubectl logs deployment/scn-monitor -n scn-demo --tail=30

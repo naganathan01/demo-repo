@@ -1,0 +1,160 @@
+# Make sure you're in the directory with all YAML files
+cd C:\Users\Nagan\Downloads\motionforge-studio\Final-demo\scn-k8s-demo
+
+# Run the complete test suite
+python run_scn_demo.py
+```
+
+---
+
+## 📊 EXPECTED OUTPUT
+```
+======================================================================
+SCN AUTO-RECOVERY DEMO - AUTOMATED TEST SUITE
+======================================================================
+
+======================================================================
+STEP 1: CLEANUP
+======================================================================
+
+ℹ Deleting namespace scn-demo...
+⏳ Waiting for cleanup (10s)...
+✓ Cleanup complete
+
+======================================================================
+STEP 2: CREATE NAMESPACE
+======================================================================
+
+namespace/scn-demo created
+✓ Namespace created and set as default
+
+======================================================================
+STEP 3: DEPLOY REDIS
+======================================================================
+
+ℹ Deploying Redis pod...
+pod/redis created
+ℹ Deploying Redis service...
+service/redis created
+ℹ Waiting for Redis to be ready...
+✓ Redis deployed and ready
+
+======================================================================
+STEP 4: CREATE CONFIGMAPS
+======================================================================
+
+ℹ Creating scn-scripts ConfigMap...
+configmap/scn-scripts created
+ℹ Creating scn-monitor-scripts ConfigMap...
+configmap/scn-monitor-scripts created
+✓ ConfigMaps created
+
+======================================================================
+STEP 5: DEPLOY RBAC
+======================================================================
+
+serviceaccount/scn-monitor-sa created
+role.rbac.authorization.k8s.io/scn-monitor-role created
+rolebinding.rbac.authorization.k8s.io/scn-monitor-binding created
+✓ RBAC deployed
+
+======================================================================
+SCENARIO 1: MISSING SCN
+======================================================================
+
+ℹ Deploying scn-app...
+deployment.apps/scn-app created
+✓ App deployed
+⏳ Waiting for app to crash (30s)...
+ℹ Validating app crashed with 'SCN MISSING' error...
+✓ App crashed as expected: 'SCN offset MISSING'
+ℹ Deploying scn-monitor...
+deployment.apps/scn-monitor created
+✓ Monitor deployed
+⏳ Waiting for monitor to start and fix (60s)...
+ℹ Validating monitor performed recovery...
+✓ Monitor performed auto-recovery
+ℹ Validating SCN in Redis...
+✓ SCN correct: 100000
+⏳ Waiting for app to restart (30s)...
+ℹ Validating app is running...
+✓ App is running normally
+
+======================================================================
+SCENARIO 1 RESULTS: 4/4 PASSED
+======================================================================
+
+======================================================================
+SCENARIO 2: WRONG SCN
+======================================================================
+
+ℹ Setting wrong SCN (200000) in Redis...
+ℹ Redis value: {"server":"QA-SAPERP","commit_scn":200000,"snapshot":false}
+ℹ Restarting app...
+⏳ Waiting for app to crash (30s)...
+ℹ Validating app crashed with 'SCN MISMATCH' error...
+✓ App crashed as expected: 'SCN MISMATCH'
+⏳ Waiting for monitor to fix (60s)...
+ℹ Validating monitor performed recovery...
+✓ Monitor detected and fixed wrong SCN
+ℹ Validating SCN corrected to 100000...
+✓ SCN correct: 100000
+⏳ Waiting for app to restart (30s)...
+ℹ Validating app is running...
+✓ App is running normally
+
+======================================================================
+SCENARIO 2 RESULTS: 4/4 PASSED
+======================================================================
+
+======================================================================
+SCENARIO 3: INVALID JSON
+======================================================================
+
+ℹ Setting invalid JSON in Redis...
+ℹ Redis value: not-valid-json
+ℹ Restarting app...
+⏳ Waiting for app to crash (30s)...
+ℹ Validating app crashed with parse error...
+✓ App crashed as expected: 'Cannot parse SCN'
+⏳ Waiting for monitor to fix (60s)...
+ℹ Validating monitor performed recovery...
+✓ Monitor detected and fixed invalid JSON
+ℹ Validating SCN is valid JSON with correct value...
+✓ SCN correct: 100000
+⏳ Waiting for app to restart (30s)...
+ℹ Validating app is running...
+✓ App is running normally
+
+======================================================================
+SCENARIO 3 RESULTS: 4/4 PASSED
+======================================================================
+
+======================================================================
+FINAL VALIDATION
+======================================================================
+
+ℹ Pod Status:
+NAME                           READY   STATUS    RESTARTS   AGE
+redis                          1/1     Running   0          8m
+scn-app-xxxxx                  1/1     Running   3          7m
+scn-monitor-xxxxx              1/1     Running   0          6m
+
+ℹ Final SCN in Redis:
+{"server":"QA-SAPERP","commit_scn":100000,"snapshot":false,...}
+
+ℹ Monitor Recovery Summary:
+Total recoveries performed: 3
+
+======================================================================
+TEST SUMMARY
+======================================================================
+
+  Scenario 1: Missing SCN: PASSED
+  Scenario 2: Wrong SCN: PASSED
+  Scenario 3: Invalid JSON: PASSED
+
+Overall: 3/3 scenarios passed
+Elapsed time: 420 seconds
+
+✅ ALL TESTS PASSED!

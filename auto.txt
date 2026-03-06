@@ -1,0 +1,80 @@
+# 1. Check monitor is actually running (not just installing packages)
+kubectl logs deployment/scn-monitor -n scn-demo --tail=50
+
+# 2. If monitor hasn't started, wait more
+Start-Sleep 60
+kubectl logs deployment/scn-monitor -n scn-demo --tail=50
+
+# 3. Fix the scn_monitor.py (missing import json)
+# Delete old configmap
+kubectl delete configmap scn-monitor-scripts -n scn-demo
+
+# Create fixed version with proper imports at the top
+@"
+import time
+import json
+import redis
+from kubernetes import client, config
+
+REDIS_HOST = "redis"
+REDIS_PORT = 6379
+SOURCE_SCN = 100000
+CHECK_INTERVAL = 5
+NAMESPACE = "scn-demo"
+
+config.load_incluster_config()
+v1 = client.CoreV1Api()
+r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+
+print("Monitor started")
+
+while True:
+    pods = v1.list_namespaced_pod(namespace=NAMESPACE, label_selector="app=scn-app").items
+    value = r.hget("metadata:debezium:offsets", "connector1")
+    
+    if not value:
+        print("SCN missing - fixing")
+        data = {"server": "QA-SAPERP", "commit_scn": SOURCE_SCN, "snapshot": False}
+        r.hset("metadata:debezium:offsets", "connector1", json.dumps(data))
+        for pod in pods:
+            print("Deleting pod:", pod.metadata.name)
+            v1.delete_namespaced_pod(pod.metadata.name, NAMESPACE)
+    else:
+        try:
+            scn_data = json.loads(value)
+            if scn_data.get("commit_scn", 0) > SOURCE_SCN:
+                print("Wrong SCN - fixing")
+                data = {"server": "QA-SAPERP", "commit_scn": SOURCE_SCN, "snapshot": False}
+                r.hset("metadata:debezium:offsets", "connector1", json.dumps(data))
+                for pod in pods:
+                    print("Deleting pod:", pod.metadata.name)
+                    v1.delete_namespaced_pod(pod.metadata.name, NAMESPACE)
+        except:
+            print("Bad JSON - fixing")
+            data = {"server": "QA-SAPERP", "commit_scn": SOURCE_SCN, "snapshot": False}
+            r.hset("metadata:debezium:offsets", "connector1", json.dumps(data))
+            for pod in pods:
+                print("Deleting pod:", pod.metadata.name)
+                v1.delete_namespaced_pod(pod.metadata.name, NAMESPACE)
+    
+    time.sleep(CHECK_INTERVAL)
+"@ | Out-File -FilePath scn_monitor_fixed.py -Encoding UTF8
+
+# Create new configmap
+kubectl create configmap scn-monitor-scripts --from-file=scn_monitor.py=scn_monitor_fixed.py -n scn-demo
+
+# Restart monitor
+kubectl rollout restart deployment/scn-monitor -n scn-demo
+
+# Wait for monitor to start
+Start-Sleep 60
+
+# Check monitor logs
+kubectl logs deployment/scn-monitor -n scn-demo --tail=30
+
+# Check if it fixed the SCN
+kubectl exec redis -n scn-demo -- redis-cli HGET metadata:debezium:offsets connector1
+
+# Check app status
+kubectl get pods -n scn-demo
+kubectl logs deployment/scn-app -n scn-demo --tail=20

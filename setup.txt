@@ -1,0 +1,777 @@
+================================================================================
+  SCN AUTO-RECOVERY DEMO - KUBERNETES COMPLETE SETUP
+  Copy this entire file and follow the instructions
+================================================================================
+
+================================================================================
+STEP 1: CREATE PROJECT DIRECTORY
+================================================================================
+
+mkdir scn-k8s-demo
+cd scn-k8s-demo
+
+================================================================================
+STEP 2: CREATE NAMESPACE
+================================================================================
+
+kubectl create namespace scn-demo
+
+# Set as default namespace (optional)
+kubectl config set-context --current --namespace=scn-demo
+
+================================================================================
+FILE 1: redis.yaml
+================================================================================
+# Save as: redis.yaml
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: redis
+  namespace: scn-demo
+  labels:
+    name: redis
+    app: redis
+spec:
+  containers:
+  - name: redis
+    image: redis:7-alpine
+    ports:
+    - containerPort: 6379
+    resources:
+      requests:
+        memory: "64Mi"
+        cpu: "50m"
+      limits:
+        memory: "128Mi"
+        cpu: "100m"
+
+================================================================================
+COMMAND: Apply redis.yaml
+================================================================================
+
+kubectl apply -f redis.yaml
+
+# Wait for Redis to be ready
+kubectl wait --for=condition=Ready pod/redis -n scn-demo --timeout=60s
+
+================================================================================
+FILE 2: redis-service.yaml
+================================================================================
+# Save as: redis-service.yaml
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: scn-demo
+spec:
+  selector:
+    name: redis
+  ports:
+  - port: 6379
+    targetPort: 6379
+  type: ClusterIP
+
+================================================================================
+COMMAND: Apply redis-service.yaml
+================================================================================
+
+kubectl apply -f redis-service.yaml
+
+# Verify service
+kubectl get svc redis -n scn-demo
+
+================================================================================
+FILE 3: app.py
+================================================================================
+# Save as: app.py
+
+#!/usr/bin/env python3
+import os
+import sys
+import time
+import json
+import redis
+
+REDIS_HOST = os.getenv('REDIS_HOST', 'redis')
+REDIS_PORT = int(os.getenv('REDIS_PORT', '6379'))
+SOURCE_SCN = int(os.getenv('SOURCE_SCN', '100000'))
+CONNECTOR_NAME = os.getenv('CONNECTOR_NAME', 'connector1')
+
+print("=" * 70)
+print("🚀 SCN DEMO APPLICATION STARTING")
+print("=" * 70)
+print(f"Redis: {REDIS_HOST}:{REDIS_PORT}")
+print(f"Source SCN: {SOURCE_SCN}")
+print(f"Connector: {CONNECTOR_NAME}")
+print("=" * 70)
+
+# Connect to Redis
+try:
+    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True, socket_timeout=5)
+    r.ping()
+    print("✓ Connected to Redis")
+except Exception as e:
+    print(f"❌ Cannot connect to Redis: {e}")
+    sys.exit(1)
+
+# Check SCN
+print("\n🔍 Checking SCN offset in Redis...")
+value = r.hget("metadata:debezium:offsets", CONNECTOR_NAME)
+
+if not value:
+    print("❌ CRITICAL: SCN offset MISSING!")
+    print("❌ Application cannot start without valid SCN")
+    print("\n💥 CRASHING... Monitor should fix this!")
+    sys.exit(1)
+
+# Parse SCN
+try:
+    data = json.loads(value)
+    commit_scn = int(data.get("commit_scn", 0))
+    print(f"✓ Found SCN: {commit_scn}")
+except Exception as e:
+    print(f"❌ Cannot parse SCN: {e}")
+    sys.exit(1)
+
+# Validate SCN
+print(f"\n🔬 Validating SCN...")
+print(f"   Stored:  {commit_scn}")
+print(f"   Source:  {SOURCE_SCN}")
+
+if commit_scn > SOURCE_SCN:
+    print("\n❌ SCN MISMATCH!")
+    print(f"❌ Stored ({commit_scn}) > Source ({SOURCE_SCN})")
+    print("❌ Similar to: 'REDO logs do not contain offset scn'")
+    print("\n💥 CRASHING... Monitor should fix this!")
+    sys.exit(1)
+
+# Run normally
+print("\n✅ SCN VALID - Running normally...")
+print("=" * 70)
+
+counter = 0
+while True:
+    counter += 1
+    current_scn = commit_scn + (counter * 100)
+    
+    print(f"\n[{time.strftime('%H:%M:%S')}] Batch #{counter}")
+    print(f"   Events: {counter * 10}")
+    print(f"   SCN: {current_scn}")
+    
+    if counter % 5 == 0:
+        data = {"server": "QA-SAPERP", "commit_scn": current_scn, "snapshot": False}
+        r.hset("metadata:debezium:offsets", CONNECTOR_NAME, json.dumps(data))
+        print(f"   💾 Updated to SCN {current_scn}")
+    
+    time.sleep(10)
+
+================================================================================
+FILE 4: scn_monitor.py
+================================================================================
+# Save as: scn_monitor.py
+
+#!/usr/bin/env python3
+import os
+import sys
+import time
+import json
+import redis
+from kubernetes import client, config
+
+REDIS_HOST = os.getenv('REDIS_HOST', 'redis')
+REDIS_PORT = int(os.getenv('REDIS_PORT', '6379'))
+SOURCE_SCN = int(os.getenv('SOURCE_SCN', '100000'))
+CONNECTOR_NAME = os.getenv('CONNECTOR_NAME', 'connector1')
+CHECK_INTERVAL = int(os.getenv('CHECK_INTERVAL', '5'))
+NAMESPACE = os.getenv('NAMESPACE', 'scn-demo')
+
+print("=" * 70)
+print("🤖 SCN MONITOR STARTING")
+print("=" * 70)
+print(f"Namespace: {NAMESPACE}")
+print(f"App Label: app=scn-app")
+print(f"Redis: {REDIS_HOST}:{REDIS_PORT}")
+print(f"Source SCN: {SOURCE_SCN}")
+print(f"Check Interval: {CHECK_INTERVAL}s")
+print("=" * 70)
+
+# Load Kubernetes config
+try:
+    config.load_incluster_config()
+    print("✓ Loaded in-cluster config")
+except:
+    config.load_kube_config()
+    print("✓ Loaded kubeconfig")
+
+v1 = client.CoreV1Api()
+
+# Connect to Redis
+try:
+    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True, socket_timeout=5)
+    r.ping()
+    print("✓ Connected to Redis")
+except Exception as e:
+    print(f"❌ Cannot connect to Redis: {e}")
+    sys.exit(1)
+
+def get_app_pods():
+    try:
+        pods = v1.list_namespaced_pod(namespace=NAMESPACE, label_selector="app=scn-app")
+        return pods.items
+    except Exception as e:
+        print(f"⚠️  Error getting pods: {e}")
+        return []
+
+def is_pod_failing(pod):
+    if not pod.status.container_statuses:
+        return False
+    
+    for status in pod.status.container_statuses:
+        if status.state.waiting and status.state.waiting.reason in ['CrashLoopBackOff', 'Error']:
+            return True
+        if status.state.terminated and status.state.terminated.exit_code != 0:
+            return True
+    return False
+
+def check_logs_for_scn_error(pod_name):
+    try:
+        logs = v1.read_namespaced_pod_log(name=pod_name, namespace=NAMESPACE, tail_lines=100)
+        
+        patterns = ['SCN offset MISSING', 'SCN MISMATCH', 'REDO logs do not contain']
+        
+        for pattern in patterns:
+            if pattern in logs:
+                return True, pattern
+        
+        return False, None
+    except:
+        return False, None
+
+def fix_scn_offset():
+    print("\n🔧 FIXING SCN...")
+    try:
+        data = {
+            "server": "QA-SAPERP",
+            "commit_scn": SOURCE_SCN,
+            "snapshot": False,
+            "fixed_at": time.strftime('%Y-%m-%d %H:%M:%S'),
+            "fixed_by": "scn-monitor"
+        }
+        r.hset("metadata:debezium:offsets", CONNECTOR_NAME, json.dumps(data))
+        print(f"   ✓ Set SCN to {SOURCE_SCN}")
+        return True
+    except Exception as e:
+        print(f"   ❌ Failed: {e}")
+        return False
+
+def delete_pod(pod_name):
+    print(f"\n🗑️  DELETING POD: {pod_name}")
+    try:
+        v1.delete_namespaced_pod(name=pod_name, namespace=NAMESPACE, body=client.V1DeleteOptions())
+        print(f"   ✓ Pod deleted - Kubernetes will recreate")
+        return True
+    except Exception as e:
+        print(f"   ❌ Failed: {e}")
+        return False
+
+def get_current_scn():
+    try:
+        value = r.hget("metadata:debezium:offsets", CONNECTOR_NAME)
+        if value:
+            data = json.loads(value)
+            return data.get("commit_scn", "N/A")
+        return "Missing"
+    except:
+        return "Error"
+
+print("\n🔍 Monitoring loop started...\n")
+
+recovery_count = 0
+last_status = {}
+
+while True:
+    try:
+        pods = get_app_pods()
+        
+        if not pods:
+            print("⏳ Waiting for app pods...")
+            time.sleep(CHECK_INTERVAL)
+            continue
+        
+        for pod in pods:
+            pod_name = pod.metadata.name
+            phase = pod.status.phase
+            
+            # Print status changes
+            if last_status.get(pod_name) != phase:
+                scn = get_current_scn()
+                print(f"\n📊 [{time.strftime('%H:%M:%S')}] Pod: {pod_name}")
+                print(f"   Phase: {phase}")
+                print(f"   SCN: {scn}")
+                last_status[pod_name] = phase
+            
+            if is_pod_failing(pod):
+                print("\n" + "=" * 70)
+                print("⚠️  ALERT: POD FAILING!")
+                print("=" * 70)
+                print(f"   Pod: {pod_name}")
+                
+                has_error, pattern = check_logs_for_scn_error(pod_name)
+                
+                if has_error:
+                    print(f"\n✓ SCN Error: '{pattern}'")
+                    print("\n" + "🔧 AUTO-RECOVERY".center(70, "="))
+                    
+                    if fix_scn_offset():
+                        if delete_pod(pod_name):
+                            recovery_count += 1
+                            print("\n" + "=" * 70)
+                            print(f"✅ RECOVERY #{recovery_count} COMPLETED!")
+                            print("=" * 70)
+                            time.sleep(30)
+                        else:
+                            print("\n❌ Failed at delete step")
+                    else:
+                        print("\n❌ Failed at fix step")
+                else:
+                    print("\nℹ️  Not SCN error - skipping")
+        
+        time.sleep(CHECK_INTERVAL)
+        
+    except KeyboardInterrupt:
+        print("\n\n👋 Stopped")
+        print(f"Recoveries: {recovery_count}")
+        break
+    except Exception as e:
+        print(f"❌ Error: {e}")
+        time.sleep(CHECK_INTERVAL)
+
+================================================================================
+COMMAND: Create ConfigMaps from Python scripts
+================================================================================
+
+kubectl create configmap scn-scripts  --from-file=app.py -n scn-demo
+
+kubectl create configmap scn-monitor-scripts --from-file=scn_monitor.py  -n scn-demo
+
+# Verify
+kubectl get configmap -n scn-demo
+
+================================================================================
+FILE 5: rbac.yaml
+================================================================================
+# Save as: rbac.yaml
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: scn-monitor-sa
+  namespace: scn-demo
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: scn-monitor-role
+  namespace: scn-demo
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: scn-monitor-binding
+  namespace: scn-demo
+subjects:
+- kind: ServiceAccount
+  name: scn-monitor-sa
+  namespace: scn-demo
+roleRef:
+  kind: Role
+  name: scn-monitor-role
+  apiGroup: rbac.authorization.k8s.io
+
+================================================================================
+COMMAND: Apply RBAC
+================================================================================
+
+kubectl apply -f rbac.yaml
+
+# Verify
+kubectl get sa,role,rolebinding -n scn-demo
+
+================================================================================
+FILE 6: app.yaml
+================================================================================
+# Save as: app.yaml
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scn-app
+  namespace: scn-demo
+  labels:
+    app: scn-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scn-app
+  template:
+    metadata:
+      labels:
+        app: scn-app
+    spec:
+      containers:
+      - name: app
+        image: python:3.11-slim
+        command:
+          - sh
+          - -c
+          - |
+            pip install redis && python /script/app.py
+        env:
+        - name: REDIS_HOST
+          value: "redis"
+        - name: REDIS_PORT
+          value: "6379"
+        - name: SOURCE_SCN
+          value: "100000"
+        - name: CONNECTOR_NAME
+          value: "connector1"
+        volumeMounts:
+        - name: script
+          mountPath: /script
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+      volumes:
+      - name: script
+        configMap:
+          name: scn-scripts
+      restartPolicy: Always
+
+================================================================================
+FILE 7: monitor.yaml
+================================================================================
+# Save as: monitor.yaml
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scn-monitor
+  namespace: scn-demo
+  labels:
+    app: scn-monitor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scn-monitor
+  template:
+    metadata:
+      labels:
+        app: scn-monitor
+    spec:
+      serviceAccountName: scn-monitor-sa
+      containers:
+      - name: monitor
+        image: python:3.11-slim
+        command:
+          - sh
+          - -c
+          - |
+            pip install kubernetes redis && python /script/scn_monitor.py
+        env:
+        - name: REDIS_HOST
+          value: "redis"
+        - name: REDIS_PORT
+          value: "6379"
+        - name: SOURCE_SCN
+          value: "100000"
+        - name: CONNECTOR_NAME
+          value: "connector1"
+        - name: CHECK_INTERVAL
+          value: "5"
+        - name: NAMESPACE
+          value: "scn-demo"
+        volumeMounts:
+        - name: script
+          mountPath: /script
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+      volumes:
+      - name: script
+        configMap:
+          name: scn-monitor-scripts
+
+================================================================================
+STEP 3: INITIALIZE REDIS WITH WRONG SCN (TRIGGER DEMO)
+================================================================================
+
+# Wait for Redis to be ready
+kubectl wait --for=condition=Ready pod/redis -n scn-demo --timeout=60s
+
+# Set WRONG SCN to trigger crash
+kubectl exec -it redis -n scn-demo -- redis-cli HSET "metadata:debezium:offsets" "connector1" '{"server":"QA-SAPERP","commit_scn":200000,"snapshot":false}'
+
+# Verify wrong SCN is set
+kubectl exec -it redis -n scn-demo -- redis-cli HGET "metadata:debezium:offsets" "connector1"
+
+# Should show: {"server":"QA-SAPERP","commit_scn":200000,"snapshot":false}
+
+================================================================================
+STEP 4: DEPLOY APP (WILL CRASH DUE TO WRONG SCN)
+================================================================================
+
+kubectl apply -f app.yaml
+
+# Watch app crash
+kubectl logs -f deployment/scn-app -n scn-demo
+
+# You should see:
+# ❌ SCN MISMATCH!
+# ❌ Stored (200000) > Source (100000)
+# 💥 CRASHING...
+
+================================================================================
+STEP 5: DEPLOY MONITOR (WILL FIX THE SCN AUTOMATICALLY)
+================================================================================
+
+kubectl apply -f monitor.yaml
+
+# Watch monitor fix the issue
+kubectl logs -f deployment/scn-monitor -n scn-demo
+
+# You should see:
+# ⚠️  ALERT: POD FAILING!
+# ✓ SCN Error detected
+# 🔧 FIXING SCN...
+# 🗑️  DELETING POD
+# ✅ RECOVERY #1 COMPLETED!
+
+================================================================================
+STEP 6: VERIFY APP STARTS SUCCESSFULLY
+================================================================================
+
+# Wait 30 seconds for new pod to start
+Start-Sleep -Seconds 30
+
+# Check app logs - should be running now
+kubectl logs deployment/scn-app -n scn-demo --tail=50
+
+# Should see:
+# ✅ SCN VALID - Running normally...
+# [HH:MM:SS] Batch #1
+# Events: 10
+# SCN: 100100
+
+================================================================================
+USEFUL MONITORING COMMANDS
+================================================================================
+
+# Watch all pods
+kubectl get pods -n scn-demo -w
+
+# Watch pod status (formatted)
+kubectl get pods -n scn-demo -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,RESTARTS:.status.containerStatuses[0].restartCount
+
+# Check Redis data
+kubectl exec -it redis -n scn-demo -- redis-cli HGET "metadata:debezium:offsets" "connector1"
+
+# View app logs (real-time)
+kubectl logs -f deployment/scn-app -n scn-demo
+
+# View monitor logs (real-time)
+kubectl logs -f deployment/scn-monitor -n scn-demo
+
+# Get all resources
+kubectl get all -n scn-demo
+
+================================================================================
+DEMO SCENARIOS
+================================================================================
+
+### SCENARIO 1: Wrong SCN (Already Set Up)
+# App crashes because SCN 200000 > 100000
+# Monitor auto-fixes it
+
+### SCENARIO 2: Missing SCN
+# Delete SCN from Redis
+kubectl exec -it redis -n scn-demo -- redis-cli HDEL "metadata:debezium:offsets" "connector1"
+
+# Restart app - will crash
+kubectl rollout restart deployment/scn-app -n scn-demo
+
+# Monitor will detect and fix
+
+### SCENARIO 3: Corrupt SCN Data
+# Set invalid JSON
+kubectl exec -it redis -n scn-demo -- redis-cli HSET "metadata:debezium:offsets" "connector1" "invalid-json"
+
+# Restart app
+kubectl rollout restart deployment/scn-app -n scn-demo
+
+# Monitor will fix
+
+### SCENARIO 4: Multiple Recoveries (Stress Test)
+# Keep setting wrong SCN - monitor keeps fixing
+for i in {1..5}; do
+  kubectl exec -it redis -n scn-demo -- redis-cli HSET "metadata:debezium:offsets" "connector1" '{"commit_scn":999999}'
+  kubectl rollout restart deployment/scn-app -n scn-demo
+  sleep 30
+done
+
+================================================================================
+TROUBLESHOOTING COMMANDS
+================================================================================
+
+# Check if Redis is ready
+kubectl get pod redis -n scn-demo
+
+# Check ConfigMaps
+kubectl get configmap -n scn-demo
+kubectl describe configmap scn-scripts -n scn-demo
+
+# Check RBAC
+kubectl get sa,role,rolebinding -n scn-demo
+
+# Check pod events
+kubectl describe pod -l app=scn-app -n scn-demo
+
+# Check monitor permissions
+kubectl auth can-i delete pods --as=system:serviceaccount:scn-demo:scn-monitor-sa -n scn-demo
+
+# Get pod logs (last crash)
+kubectl logs deployment/scn-app -n scn-demo --previous
+
+# Exec into Redis
+kubectl exec -it redis -n scn-demo -- sh
+
+# Exec into app pod
+kubectl exec -it deployment/scn-app -n scn-demo -- sh
+
+================================================================================
+CLEANUP COMMANDS
+================================================================================
+
+# Delete all resources
+kubectl delete namespace scn-demo
+
+# Or delete individually
+kubectl delete deployment scn-app scn-monitor -n scn-demo
+kubectl delete pod redis -n scn-demo
+kubectl delete service redis -n scn-demo
+kubectl delete configmap scn-scripts scn-monitor-scripts -n scn-demo
+kubectl delete sa scn-monitor-sa -n scn-demo
+kubectl delete role scn-monitor-role -n scn-demo
+kubectl delete rolebinding scn-monitor-binding -n scn-demo
+
+# Switch back to default namespace (optional)
+kubectl config set-context --current --namespace=default
+
+================================================================================
+VERIFICATION CHECKLIST
+================================================================================
+
+After setup, verify:
+
+✓ Namespace created:
+  kubectl get namespace scn-demo
+
+✓ Redis running:
+  kubectl get pod redis -n scn-demo
+
+✓ Wrong SCN set:
+  kubectl exec redis -n scn-demo -- redis-cli HGET metadata:debezium:offsets connector1
+  # Should show commit_scn: 200000
+
+✓ App crashed initially:
+  kubectl logs deployment/scn-app -n scn-demo | grep "CRASHING"
+
+✓ Monitor detected and fixed:
+  kubectl logs deployment/scn-monitor -n scn-demo | grep "RECOVERY.*COMPLETED"
+
+✓ App running successfully now:
+  kubectl logs deployment/scn-app -n scn-demo | grep "Running normally"
+
+✓ Correct SCN in Redis:
+  kubectl exec redis -n scn-demo -- redis-cli HGET metadata:debezium:offsets connector1
+  # Should show commit_scn: 100000
+
+================================================================================
+COMPLETE SETUP SCRIPT (PowerShell)
+================================================================================
+
+# Save as: setup-k8s-demo.ps1
+
+Write-Host "🚀 Setting up SCN Demo in Kubernetes..." -ForegroundColor Yellow
+
+# Create namespace
+kubectl create namespace scn-demo
+kubectl config set-context --current --namespace=scn-demo
+
+# Apply Redis
+kubectl apply -f redis.yaml
+kubectl apply -f redis-service.yaml
+kubectl wait --for=condition=Ready pod/redis -n scn-demo --timeout=60s
+
+# Create ConfigMaps
+kubectl create configmap scn-scripts --from-file=app.py -n scn-demo
+kubectl create configmap scn-monitor-scripts --from-file=scn_monitor.py -n scn-demo
+
+# Set WRONG SCN to trigger demo
+kubectl exec -it redis -n scn-demo -- redis-cli HSET "metadata:debezium:offsets" "connector1" '{"server":"QA-SAPERP","commit_scn":200000,"snapshot":false}'
+
+# Apply RBAC
+kubectl apply -f rbac.yaml
+
+# Deploy app (will crash)
+kubectl apply -f app.yaml
+
+Write-Host "`n⏳ Waiting 10s for app to crash..." -ForegroundColor Yellow
+Start-Sleep -Seconds 10
+
+# Deploy monitor (will fix)
+kubectl apply -f monitor.yaml
+
+Write-Host "`n✅ Setup complete!" -ForegroundColor Green
+Write-Host "`nWatch the demo:" -ForegroundColor Yellow
+Write-Host "  Terminal 1: kubectl logs -f deployment/scn-app -n scn-demo" -ForegroundColor Cyan
+Write-Host "  Terminal 2: kubectl logs -f deployment/scn-monitor -n scn-demo" -ForegroundColor Cyan
+Write-Host "  Terminal 3: kubectl get pods -n scn-demo -w" -ForegroundColor Cyan
+
+================================================================================
+END OF SETUP GUIDE
+================================================================================
+
+This complete setup will:
+1. Create a Redis pod to store SCN offsets
+2. Set a WRONG SCN (200000) that's higher than SOURCE_SCN (100000)
+3. Deploy app that will crash due to wrong SCN
+4. Deploy monitor that detects the crash and fixes it automatically
+5. App restarts successfully with correct SCN
+
+The monitor will:
+- Detect when app pods are crashing
+- Check logs for SCN errors
+- Fix the SCN in Redis to correct value (100000)
+- Delete the failing pod
+- Kubernetes recreates the pod
+- New pod starts successfully with correct SCN
+
+This demonstrates automatic recovery from SCN offset issues!
